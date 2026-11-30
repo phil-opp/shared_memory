@@ -1,5 +1,9 @@
 # Changelog
 
+# Unreleased
+
+- Windows: use `windows-sys` 0.61 instead of `win-sys` 0.3 (and with it `windows` 0.34), whose import library binds `WaitOnAddress`/`WakeByAddress*` to `vertdll.dll` and can crash every lock in programs that link this crate
+
 # 0.13.0
 
 - Create crate as fork of `shared_memory` crate

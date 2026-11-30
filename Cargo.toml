@@ -35,7 +35,7 @@ nix = { version = "0.26", default-features = false, features = ["fs", "mman"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-win-sys = "0.3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Memory"] }
 
 [dev-dependencies]
 raw_sync = "0.1"
