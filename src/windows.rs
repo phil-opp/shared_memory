@@ -1,12 +1,64 @@
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::PathBuf;
 
 use crate::{log::*, ShmemConf};
-use win_sys::*;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GENERIC_READ,
+    GENERIC_WRITE, HANDLE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
+    FILE_MAP_ALL_ACCESS, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
 
 use crate::ShmemError;
+
+/// A mapped view, unmapped on drop (formerly win-sys's `ViewOfFile`).
+pub struct ViewOfFile(*mut core::ffi::c_void);
+impl ViewOfFile {
+    pub fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+impl Drop for ViewOfFile {
+    fn drop(&mut self) {
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 });
+        }
+    }
+}
+
+/// A file-mapping handle, closed on drop (formerly win-sys's `FileMapping`).
+pub struct FileMapping(HANDLE);
+impl FileMapping {
+    pub fn as_handle(&self) -> HANDLE {
+        self.0
+    }
+}
+impl Drop for FileMapping {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// `s` as a NUL-terminated UTF-16 string.
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn last_error() -> u32 {
+    unsafe { GetLastError() }
+}
 
 #[derive(Clone, Default)]
 pub struct ShmemConfExt {
@@ -66,9 +118,9 @@ impl Drop for MapData {
             debug!("Setting mapping to delete after everyone has closed it");
             match OpenOptions::new()
                 .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .create(false)
-                .attributes((FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE).0)
+                .attributes(FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)
                 .open(&file_path)
             {
                 Ok(_) => {
@@ -150,8 +202,8 @@ fn new_map(
     let mut opt = OpenOptions::new();
     opt.read(true)
         .write(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-        .attributes((FILE_ATTRIBUTE_TEMPORARY).0);
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY);
     if create {
         opt.create_new(true);
     } else {
@@ -170,37 +222,38 @@ fn new_map(
             let low_size: u32 = (map_size as u64 & 0xFFFF_FFFF_u64) as u32;
             trace!(
                 "CreateFileMapping({:?}, NULL, {:X}, {}, {}, '{}')",
-                HANDLE(f.as_raw_handle() as _),
-                PAGE_READWRITE.0,
+                f.as_raw_handle(),
+                PAGE_READWRITE,
                 high_size,
                 low_size,
                 unique_id,
             );
 
-            match CreateFileMapping(
-                HANDLE(f.as_raw_handle() as _),
-                None,
-                PAGE_READWRITE,
-                high_size,
-                low_size,
-                unique_id,
-            ) {
-                Ok(v) => {
-                    persistent_file = Some(f);
-                    v
-                }
-                Err(e) => {
-                    let err_code = e.win32_error().unwrap();
-                    return if err_code == ERROR_ALREADY_EXISTS {
-                        Err(ShmemError::MappingIdExists)
+            let name = wide(unique_id);
+            let h = unsafe {
+                CreateFileMappingW(
+                    f.as_raw_handle() as HANDLE,
+                    core::ptr::null(),
+                    PAGE_READWRITE,
+                    high_size,
+                    low_size,
+                    name.as_ptr(),
+                )
+            };
+            if !h.is_null() {
+                persistent_file = Some(f);
+                FileMapping(h)
+            } else {
+                let err_code = last_error();
+                return if err_code == ERROR_ALREADY_EXISTS {
+                    Err(ShmemError::MappingIdExists)
+                } else {
+                    Err(if create {
+                        ShmemError::MapCreateFailed(err_code)
                     } else {
-                        Err(if create {
-                            ShmemError::MapCreateFailed(err_code.0)
-                        } else {
-                            ShmemError::MapOpenFailed(err_code.0)
-                        })
-                    };
-                }
+                        ShmemError::MapOpenFailed(err_code)
+                    })
+                };
             }
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(ShmemError::MappingIdExists),
@@ -208,7 +261,7 @@ fn new_map(
             if create {
                 return Err(ShmemError::MapCreateFailed(e.raw_os_error().unwrap() as _));
             } else if !allow_raw {
-                return Err(ShmemError::MapOpenFailed(ERROR_FILE_NOT_FOUND.0));
+                return Err(ShmemError::MapOpenFailed(ERROR_FILE_NOT_FOUND));
             }
 
             // This may be a mapping that isnt managed by this crate
@@ -219,15 +272,15 @@ fn new_map(
                 false,
                 unique_id,
             );
-            match OpenFileMapping(FILE_MAP_ALL_ACCESS, false, unique_id) {
-                Ok(h) => h,
-                Err(e) => {
-                    return Err(ShmemError::MapOpenFailed(e.win32_error().unwrap().0));
-                }
+            let name = wide(unique_id);
+            let h = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.as_ptr()) };
+            if h.is_null() {
+                return Err(ShmemError::MapOpenFailed(last_error()));
             }
+            FileMapping(h)
         }
     };
-    trace!("0x{:X}", map_h);
+    trace!("{:p}", map_h.as_handle());
 
     //Map mapping into address space
     debug!("Loading mapping into address space");
@@ -236,24 +289,25 @@ fn new_map(
     } else {
         FILE_MAP_READ
     };
-    trace!("MapViewOfFile(0x{:X}, {:X}, 0, 0, 0)", map_h, access.0,);
-    let map_ptr = match MapViewOfFile(map_h.as_handle(), access, 0, 0, 0) {
-        Ok(v) => v,
-        Err(e) => {
-            return Err(if create {
-                ShmemError::MapCreateFailed(e.win32_error().unwrap().0)
-            } else {
-                ShmemError::MapOpenFailed(e.win32_error().unwrap().0)
-            })
-        }
-    };
-    trace!("\t{:p}", map_ptr);
+    trace!("MapViewOfFile({:p}, {:X}, 0, 0, 0)", map_h.as_handle(), access);
+    let view = unsafe { MapViewOfFile(map_h.as_handle(), access, 0, 0, 0) };
+    if view.Value.is_null() {
+        let err_code = last_error();
+        return Err(if create {
+            ShmemError::MapCreateFailed(err_code)
+        } else {
+            ShmemError::MapOpenFailed(err_code)
+        });
+    }
+    let map_ptr = ViewOfFile(view.Value);
+    trace!("\t{:p}", map_ptr.as_mut_ptr());
 
     if !create {
         //Get the real size of the openned mapping
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        if let Err(e) = VirtualQuery(map_ptr.as_mut_ptr(), &mut info) {
-            return Err(ShmemError::UnknownOsError(e.win32_error().unwrap().0));
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        let size = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        if unsafe { VirtualQuery(map_ptr.as_mut_ptr(), &mut info, size) } < size {
+            return Err(ShmemError::UnknownOsError(last_error()));
         }
         map_size = info.RegionSize;
     }
